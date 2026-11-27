@@ -9,12 +9,10 @@
 #import "JitouchAppDelegate.h"
 #import "Settings.h"
 #import "Gesture.h"
-#import "CursorWindow.h"
 #import <Carbon/Carbon.h>
 #import <CoreFoundation/CFPreferences.h>
 #import "SystemPreferences.h"
 
-CursorWindow *cursorWindow;
 CGKeyCode keyMap[128]; // for dvorak support
 
 @implementation JitouchAppDelegate
@@ -96,7 +94,8 @@ CGKeyCode keyMap[128]; // for dvorak support
 
 
 - (void)quit:(id)sender {
-    [self unloadJitouchLaunchAgent];
+    if ([[[NSBundle mainBundle] bundleIdentifier] isEqualToString:(NSString *)appID])
+        [self unloadJitouchLaunchAgent];
 
     // Quit
     [NSApp terminate: sender];
@@ -184,8 +183,6 @@ void languageChanged(CFNotificationCenterRef center, void *observer, CFStringRef
     // Move this task to prefpane instead. Starting at Sierra
     //[self addJitouchToLoginItems];
 
-    cursorWindow = [[CursorWindow alloc] init];
-
     //languageChanged(NULL, NULL, NULL, NULL, NULL);
 
     gesture = [[Gesture alloc] init];
@@ -211,13 +208,6 @@ void languageChanged(CFNotificationCenterRef center, void *observer, CFStringRef
 
 - (void)reload {
     [gesture reload];
-}
-
-#pragma mark -
-
-- (void) dealloc {
-    [cursorWindow release];
-    [super dealloc];
 }
 
 @end

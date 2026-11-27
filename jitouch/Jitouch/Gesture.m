@@ -16,8 +16,6 @@
 
 #import "Settings.h"
 #import "JitouchAppDelegate.h"
-#import "CursorWindow.h"
-#import "CursorView.h"
 #import "GestureWindow.h"
 #import "SizeHistory.h"
 #import "KeyUtility.h"
@@ -227,7 +225,6 @@ static void turnOffMagicMouse() {
     simulating = 0;
     disableHorizontalScroll = 0;
     quickTabSwitching = 0;
-    [cursorWindow orderOut:nil];
 }
 
 static void turnOffCharacters() {
@@ -310,57 +307,63 @@ static CFTypeRef getForemostApp() {
     return NULL;
 }
 
-static void getWindowPos(CFTypeRef winRef, CGFloat *x, CGFloat *y) {
-    CFTypeRef positionRef;
-    if (winRef && AXUIElementCopyAttributeValue(winRef, kAXPositionAttribute, &positionRef) == kAXErrorSuccess) {
-        CGPoint pos;
-        AXValueGetValue((AXValueRef)positionRef, kAXValueCGPointType, &pos);
-        *x = pos.x;
-        *y = pos.y;
-        CFRelease(positionRef);
-    }
+static BOOL readWindowValue(AXUIElementRef window, CFStringRef attribute, AXValueType type, void *result) {
+    CFTypeRef value = NULL;
+    if (!window || AXUIElementCopyAttributeValue(window, attribute, &value) != kAXErrorSuccess || !value)
+        return NO;
+    BOOL valid = CFGetTypeID(value) == AXValueGetTypeID() && AXValueGetValue(value, type, result);
+    CFRelease(value);
+    return valid;
 }
 
-static void getWindowSize(CFTypeRef winRef, CGFloat *w, CGFloat *h) {
-    CFTypeRef sizeRef;
-    if (winRef && AXUIElementCopyAttributeValue(winRef, kAXSizeAttribute, &sizeRef) == kAXErrorSuccess) {
-        CGSize size;
-        AXValueGetValue((AXValueRef)sizeRef, kAXValueCGSizeType, &size);
-        *w = size.width;
-        *h = size.height;
-        CFRelease(sizeRef);
-    }
+static BOOL getWindowPos(CFTypeRef winRef, CGFloat *x, CGFloat *y) {
+    CGPoint pos;
+    if (!readWindowValue(winRef, kAXPositionAttribute, kAXValueCGPointType, &pos))
+        return NO;
+    *x = pos.x;
+    *y = pos.y;
+    return YES;
 }
 
-static void setWindowPos(CFTypeRef window, CGFloat x, CGFloat y) {
+static BOOL getWindowSize(CFTypeRef winRef, CGFloat *w, CGFloat *h) {
+    CGSize size;
+    if (!readWindowValue(winRef, kAXSizeAttribute, kAXValueCGSizeType, &size))
+        return NO;
+    *w = size.width;
+    *h = size.height;
+    return YES;
+}
+
+static BOOL writeWindowValue(AXUIElementRef window, CFStringRef attribute, AXValueType type, const void *value) {
+    if (!window)
+        return NO;
+    AXValueRef axValue = AXValueCreate(type, value);
+    if (!axValue)
+        return NO;
+    AXError result = AXUIElementSetAttributeValue(window, attribute, axValue);
+    CFRelease(axValue);
+    if (result != kAXErrorSuccess && logLevel >= LOG_LEVEL_DEBUG)
+        NSLog(@"Could not set %@ on the target window (AX error %d)", (NSString *)attribute, result);
+    return result == kAXErrorSuccess;
+}
+
+static BOOL setWindowPos(CFTypeRef window, CGFloat x, CGFloat y) {
     CGPoint t1 = CGPointMake(x, y);
-    CFTypeRef newLocRef = AXValueCreate(kAXValueCGPointType, (void *)&t1);
-    if (newLocRef) {
-        if (window)
-            AXUIElementSetAttributeValue(window, kAXPositionAttribute, newLocRef);
-        CFRelease(newLocRef);
-    }
+    return writeWindowValue(window, kAXPositionAttribute, kAXValueCGPointType, &t1);
 }
 
-static int setWindowSize(CFTypeRef window, CGFloat w, CGFloat h) {
+static BOOL setWindowSize(CFTypeRef window, CGFloat w, CGFloat h) {
     CGSize t2 = CGSizeMake(w, h);
-    CFTypeRef newSizeRef = AXValueCreate(kAXValueCGSizeType, (void *)&t2);
-    if (newSizeRef) {
-        if (window && AXUIElementSetAttributeValue(window, kAXSizeAttribute, newSizeRef) != kAXErrorSuccess) {
-            CFRelease(newSizeRef);
-            return 0;
-        }
-        CFRelease(newSizeRef);
-    }
-    return 1;
+    return writeWindowValue(window, kAXSizeAttribute, kAXValueCGSizeType, &t2);
 }
-static void setWindowPos2(CFTypeRef window, CGFloat x, CGFloat y, CGFloat baseX, CGFloat baseY, CGFloat appX, CGFloat appY) {
-    setWindowPos(window, appX+x-baseX, appY+y-baseY);
+static BOOL setWindowPos2(CFTypeRef window, CGFloat x, CGFloat y, CGFloat baseX, CGFloat baseY, CGFloat appX, CGFloat appY) {
+    return setWindowPos(window, appX+x-baseX, appY+y-baseY);
 }
-static int setWindowSize2(CFTypeRef window, CGFloat x, CGFloat y, CGFloat baseX, CGFloat baseY) {
+static BOOL setWindowSize2(CFTypeRef window, CGFloat x, CGFloat y, CGFloat baseX, CGFloat baseY) {
     CGFloat appW, appH;
-    getWindowSize(window, &appW, &appH);
-    return setWindowSize(window, appW+x-baseX, appH+y-baseY);
+    if (!getWindowSize(window, &appW, &appH))
+        return NO;
+    return setWindowSize(window, MAX(1, appW+x-baseX), MAX(1, appH+y-baseY));
 }
 static void maximizeForemostWindow() {
     CFTypeRef winRef = getForemostApp();
@@ -500,10 +503,121 @@ static CFTypeRef activateWindowAtPosition(CGFloat x, CGFloat y) {
     return nil;
 }
 
+static BOOL windowSupportsGesture(AXUIElementRef element, BOOL resizing, CGRect *frame) {
+    CFTypeRef role = NULL;
+    if (!element || CFGetTypeID(element) != AXUIElementGetTypeID() ||
+        AXUIElementCopyAttributeValue(element, kAXRoleAttribute, &role) != kAXErrorSuccess || !role)
+        return NO;
+    BOOL isWindow = CFEqual(role, kAXWindowRole);
+    CFRelease(role);
+    if (!isWindow ||
+        !getWindowPos(element, &frame->origin.x, &frame->origin.y) ||
+        !getWindowSize(element, &frame->size.width, &frame->size.height) ||
+        CGRectIsEmpty(*frame))
+        return NO;
+
+    Boolean settable = false;
+    CFStringRef attribute = resizing ? kAXSizeAttribute : kAXPositionAttribute;
+    AXError status = AXUIElementIsAttributeSettable(element, attribute, &settable);
+    return status != kAXErrorAttributeUnsupported && (status != kAXErrorSuccess || settable);
+}
+
+static AXUIElementRef copyWindowFromHit(AXUIElementRef hit, CGPoint point, BOOL resizing) {
+    CGRect frame;
+    if (windowSupportsGesture(hit, resizing, &frame) && CGRectContainsPoint(frame, point))
+        return (AXUIElementRef)CFRetain(hit);
+
+    const CFStringRef attributes[] = {kAXWindowAttribute, kAXTopLevelUIElementAttribute};
+    for (size_t i = 0; i < sizeof(attributes) / sizeof(attributes[0]); i++) {
+        CFTypeRef window = NULL;
+        if (AXUIElementCopyAttributeValue(hit, attributes[i], &window) == kAXErrorSuccess &&
+            windowSupportsGesture(window, resizing, &frame) && CGRectContainsPoint(frame, point))
+            return (AXUIElementRef)window;
+        CFSafeRelease(window);
+    }
+    return NULL;
+}
+
+static AXUIElementRef copyWindowFromWindowList(CGPoint point, BOOL resizing) {
+    // Use the frontmost visible window at the pointer when a custom view's AX hit
+    // does not identify its owning window. Match only the same process and frame.
+    NSArray *visible = (NSArray *)CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    pid_t owner = 0;
+    CGRect visibleFrame = CGRectNull;
+    for (NSDictionary *entry in visible) {
+        if ([[entry objectForKey:(NSString *)kCGWindowLayer] intValue] != 0)
+            continue;
+        NSDictionary *bounds = [entry objectForKey:(NSString *)kCGWindowBounds];
+        if (bounds && CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)bounds, &visibleFrame) &&
+            CGRectContainsPoint(visibleFrame, point)) {
+            owner = [[entry objectForKey:(NSString *)kCGWindowOwnerPID] intValue];
+            break;
+        }
+    }
+    [visible release];
+    if (owner <= 0 || owner == getpid())
+        return NULL;
+
+    AXUIElementRef app = AXUIElementCreateApplication(owner);
+    CFTypeRef windows = NULL;
+    AXUIElementRef match = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &windows) == kAXErrorSuccess &&
+        windows && CFGetTypeID(windows) == CFArrayGetTypeID()) {
+        // AX and WindowServer bounds may differ slightly around custom window borders.
+        CGFloat bestDifference = 9;
+        for (id candidate in (NSArray *)windows) {
+            AXUIElementRef window = (AXUIElementRef)candidate;
+            CGRect frame;
+            if (!windowSupportsGesture(window, resizing, &frame) || !CGRectContainsPoint(frame, point))
+                continue;
+            CGFloat difference = fabs(frame.origin.x - visibleFrame.origin.x) +
+                fabs(frame.origin.y - visibleFrame.origin.y) +
+                fabs(frame.size.width - visibleFrame.size.width) +
+                fabs(frame.size.height - visibleFrame.size.height);
+            if (difference < bestDifference) {
+                bestDifference = difference;
+                match = window;
+            }
+        }
+        if (match)
+            CFRetain(match);
+    }
+    CFSafeRelease(windows);
+    CFRelease(app);
+    return match;
+}
+
+static AXUIElementRef activateWindowForGesture(CGFloat x, CGFloat y, BOOL resizing) {
+    if (!systemWideElement)
+        return NULL;
+
+    CGPoint point = CGPointMake(x, y);
+    AXUIElementRef hit = NULL;
+    AXUIElementRef window = NULL;
+    if (AXUIElementCopyElementAtPosition(systemWideElement, x, y, &hit) == kAXErrorSuccess && hit)
+        window = copyWindowFromHit(hit, point, resizing);
+    CFSafeRelease(hit);
+
+    if (!window)
+        window = copyWindowFromWindowList(point, resizing);
+    if (!window) {
+        if (logLevel >= LOG_LEVEL_DEBUG)
+            NSLog(@"Could not find a target window for %@", resizing ? @"Resize" : @"Move");
+        return NULL;
+    }
+
+    AXUIElementPerformAction(window, kAXRaiseAction);
+    pid_t pid = 0;
+    ProcessSerialNumber process = {0, 0};
+    if (AXUIElementGetPid(window, &pid) == kAXErrorSuccess && GetProcessForPID(pid, &process) == noErr)
+        SetFrontProcessWithOptions(&process, kSetFrontProcessFrontWindowOnly);
+    return window;
+}
+
 static CGFloat findTabGroup_lx;
-static void findTabGroup2(CFTypeRef windowRef, float cx, float cy) {
+static void findTabGroup2(CFTypeRef windowRef, float cx) {
     CFTypeRef tmp, tmp2;
-    float tabY = 0.0;
     int flag = 1;
 
     // windowRef = AXWindow of Safari
@@ -522,10 +636,8 @@ static void findTabGroup2(CFTypeRef windowRef, float cx, float cy) {
                         CFTypeRef theMenu = (CFStringRef)CFArrayGetValueAtIndex(tmp2, i);
 
                         CGFloat x, y, w, h;
-                        getWindowPos(theMenu, &x, &y);
-                        getWindowSize(theMenu, &w, &h);
-                        tabY = y;
-                        if (cx >= x && cx < x+w) {
+                        if (getWindowPos(theMenu, &x, &y) && getWindowSize(theMenu, &w, &h) &&
+                            cx >= x && cx < x+w) {
                             if (fabs(findTabGroup_lx - x) > 10) {
                                 AXUIElementPerformAction(theMenu, kAXPressAction);
                                 flag = 0;
@@ -540,8 +652,6 @@ static void findTabGroup2(CFTypeRef windowRef, float cx, float cy) {
         }
         CFRelease(tmp);
     }
-    NSRect scr = [[NSScreen mainScreen] frame];
-    [cursorWindow setFrameOrigin:NSMakePoint(cx - 31, scr.size.height - tabY - 20)];
 }
 
 static int selectSafariTab() {
@@ -563,7 +673,7 @@ static int selectSafariTab() {
 
                 if (focusedElement && AXUIElementCopyAttributeValue(focusedElement, kAXWindowAttribute, &windowRef) != kAXErrorSuccess)
                     windowRef = focusedElement;
-                findTabGroup2(windowRef, x, y);
+                findTabGroup2(windowRef, x);
                 ret = 1;
                 if (windowRef != focusedElement)
                     CFSafeRelease(windowRef);
@@ -974,14 +1084,6 @@ static void doCommand(NSString *gesture, int device) {
     CFSafeRelease(axui);
 }
 
-static void setCursorWindowAtMouse() {
-    CGEventRef ourEvent = CGEventCreate(NULL);
-    CGPoint location = CGEventGetUnflippedLocation(ourEvent);
-    CFRelease(ourEvent);
-    [cursorWindow setFrameOrigin:NSMakePoint(location.x - 31, location.y - 29)];
-}
-
-
 #pragma mark - Trackpad
 
 static void gestureTrackpadChangeSpace(const Finger *data, int nFingers) {
@@ -1205,32 +1307,16 @@ static int gestureTrackpadMoveResize(const Finger *data, int nFingers, double ti
         if (step2 == 0) {
             if (firstTime) {
                 getMousePosition(&baseX, &baseY);
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    @autoreleasepool {
-                        [cursorWindow orderOut:nil];
-                    }
-                });
                 if (cWindow == nil)
-                    cWindow = activateWindowAtPosition(baseX, baseY);
+                    cWindow = activateWindowForGesture(baseX, baseY, type == 2);
 
-                if (cWindow == NULL) {
+                if (!getWindowPos(cWindow, &appX, &appY)) {
+                    CFSafeRelease(cWindow);
+                    cWindow = nil;
                     type = 0;
-                } else {
-                    getWindowPos(cWindow, &appX, &appY);
-
-                    cursorImageType = type - 1;
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        @autoreleasepool {
-                            [cursorWindow display];
-                            [[cursorWindow contentView] setNeedsDisplay:YES];
-                            setCursorWindowAtMouse();
-                            [cursorWindow setLevel:NSScreenSaverWindowLevel];
-                            [cursorWindow makeKeyAndOrderFront:nil];
-                        }
-                    });
-
-                    moveResizeFlag = 1;
                 }
+                moveResizeFlag = type != 0;
+                shouldExitMoveResize = 0;
             }
             firstTime = 0;
             if (nFingers == 1) {
@@ -1241,39 +1327,22 @@ static int gestureTrackpadMoveResize(const Finger *data, int nFingers, double ti
             if (nFingers == 1 && !shouldExitMoveResize) {
                 CGFloat x, y;
                 getMousePosition(&x, &y);
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    @autoreleasepool {
-                        setCursorWindowAtMouse();
-                    }
-                });
-                if (type == 1) {
-                    setWindowPos2(cWindow, x, y, baseX, baseY, appX, appY);
+                BOOL updated = type == 1
+                    ? setWindowPos2(cWindow, x, y, baseX, baseY, appX, appY)
+                    : setWindowSize2(cWindow, x, y, baseX, baseY);
+                if (!updated) {
+                    type = 0;
+                    CFSafeRelease(cWindow);
+                    cWindow = nil;
+                    moveResizeFlag = 0;
                 } else if (type == 2) {
-                    if (!setWindowSize2(cWindow, x, y, baseX, baseY)) {
-                        type = 0;
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            @autoreleasepool {
-                                [cursorWindow orderOut:nil];
-                            }
-                        });
-                        CFSafeRelease(cWindow);
-                        cWindow = nil;
-
-                        moveResizeFlag = 0;
-                        //CGEventTapEnable(eventClick, false);
-                    } else {
-                        float nx = x, ny = y;
-                        if (x >= appX + 3)
-                            baseX = x;
-                        else
-                            nx = appX + 3;
-                        if (y >= appY + 3)
-                            baseY = y;
-                        else
-                            ny = appY + 3;
-                        if (nx != x || ny != y) {
-                            mouseClick(8, nx, ny);
-                        }
+                    CGFloat nx = MAX(x, appX + 3), ny = MAX(y, appY + 3);
+                    if (x == nx)
+                        baseX = x;
+                    if (y == ny)
+                        baseY = y;
+                    if (nx != x || ny != y) {
+                        mouseClick(8, nx, ny);
                     }
                 }
                 if (sttime == -1) {
@@ -1296,12 +1365,6 @@ static int gestureTrackpadMoveResize(const Finger *data, int nFingers, double ti
                 type = 0;
                 CFSafeRelease(cWindow);
                 cWindow = nil;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    @autoreleasepool {
-                        [cursorWindow orderOut:nil];
-                    }
-                });
-
                 moveResizeFlag = 0;
                 //CGEventTapEnable(eventClick, false);
 
@@ -1309,17 +1372,16 @@ static int gestureTrackpadMoveResize(const Finger *data, int nFingers, double ti
             } else if (nFingers == 0)
                 sttime = -1;
         } else if (step2 == 2) {
-            if (nFingers >= 3 ||
+            if (nFingers == 1 && timestamp - sttime <= clickSpeed) {
+                firstTime = 1;
+                step2 = 0;
+                type = (type == 1) ? 2 : 1;
+            } else if (nFingers != 2 ||
                timestamp - sttime > clickSpeed ||
                lenSqr(fing2[0][0], fing2[0][1], data[0].px, data[0].py) > 0.001 ||
                lenSqr(fing2[1][0], fing2[1][1], data[1].px, data[1].py) > 0.001
                ) {
                 step2 = 3;
-            }
-            if (nFingers == 1) {
-                firstTime = 1;
-                step2 = 0;
-                type = (type == 1) ? 2 : 1;
             }
         } else if (step2 == 3 && nFingers == 1) {
             step2 = 0;
@@ -1382,12 +1444,6 @@ static int gestureTrackpadMoveResize(const Finger *data, int nFingers, double ti
                         type = 0;
                         CFSafeRelease(cWindow);
                         cWindow = nil;
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            @autoreleasepool {
-                                [cursorWindow orderOut:nil];
-                            }
-                        });
-
                         moveResizeFlag = 0;
                     } else if (data[!min].py < fing[1][1]) {
                         if ([commandForGesture(@"One-Fix One-Slide", TRACKPAD) isEqualToString:@"Move / Resize"] && !isMouseOnEmptySpace())
@@ -2395,11 +2451,6 @@ static int gestureMagicMouseV(const Finger *data, int nFingers) {
         if (nFingers == 0 || nFingers > 2) {
             CFSafeRelease(cWindow);
             cWindow = nil;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                @autoreleasepool {
-                    [cursorWindow orderOut:nil];
-                }
-            });
             type = 0;
             firstTouch = 1;
             reset = 0;
@@ -2414,63 +2465,35 @@ static int gestureMagicMouseV(const Finger *data, int nFingers) {
 
     if (init) {
         getMousePosition(&baseX, &baseY);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            @autoreleasepool {
-                [cursorWindow orderOut:nil];
-            }
-        });
         if (cWindow == nil)
-            cWindow = activateWindowAtPosition(baseX, baseY);
-
-        if (cWindow == nil) {
+            cWindow = activateWindowForGesture(baseX, baseY, type == 2);
+        if (!getWindowPos(cWindow, &appX, &appY)) {
+            CFSafeRelease(cWindow);
+            cWindow = nil;
             type = 0;
-        } else {
-            getWindowPos(cWindow, &appX, &appY);
-
-            cursorImageType = type - 1;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                @autoreleasepool {
-                    [cursorWindow display];
-                    [[cursorWindow contentView] setNeedsDisplay:YES];
-                    setCursorWindowAtMouse();
-                    [cursorWindow setLevel:NSScreenSaverWindowLevel];
-                    [cursorWindow makeKeyAndOrderFront:nil];
-                }
-            });
         }
     }
     if (type) {
         CGFloat x, y;
         getMousePosition(&x, &y);
         if (init || x != lastMouseX || y != lastMouseY) {
-            setCursorWindowAtMouse();
-            if (type == 1) {
-                setWindowPos2(cWindow, x, y, baseX, baseY, appX, appY);
+            BOOL updated = type == 1
+                ? setWindowPos2(cWindow, x, y, baseX, baseY, appX, appY)
+                : setWindowSize2(cWindow, x, y, baseX, baseY);
+            if (!updated) {
+                CFSafeRelease(cWindow);
+                cWindow = nil;
+                type = 0;
+                firstTouch = 1;
+                reset = 0;
             } else if (type == 2) {
-                if (!setWindowSize2(cWindow, x, y, baseX, baseY)) {
-                    CFSafeRelease(cWindow);
-                    cWindow = nil;
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        @autoreleasepool {
-                            [cursorWindow orderOut:nil];
-                        }
-                    });
-                    type = 0;
-                    firstTouch = 1;
-                    reset = 0;
-                } else {
-                    float nx = x, ny = y;
-                    if (x >= appX + 3)
-                        baseX = x;
-                    else
-                        nx = appX + 3;
-                    if (y >= appY + 3)
-                        baseY = y;
-                    else
-                        ny = appY + 3;
-                    if (nx != x || ny != y) {
-                        mouseClick(8, nx, ny);
-                    }
+                CGFloat nx = MAX(x, appX + 3), ny = MAX(y, appY + 3);
+                if (x == nx)
+                    baseX = x;
+                if (y == ny)
+                    baseY = y;
+                if (nx != x || ny != y) {
+                    mouseClick(8, nx, ny);
                 }
             }
             lastMouseX = x;
@@ -2584,12 +2607,6 @@ static int gestureMagicMouseThumb(const Finger *data, int nFingers) {
                 if ([commandForGesture(@"Thumb", MAGICMOUSE) isEqualToString:@"Quick Tab Switching"]) {
                     findTabGroup_lx = -99999;
                     if (selectSafariTab()) { // mouse is on Safari
-                        cursorImageType = 2;
-                        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-                        [cursorWindow display];
-                        [cursorWindow setLevel:NSScreenSaverWindowLevel];
-                        [cursorWindow makeKeyAndOrderFront:nil];
-                        [pool release];
                         type = 1;
                         quickTabSwitching = 1;
                     }
@@ -2612,9 +2629,6 @@ static int gestureMagicMouseThumb(const Finger *data, int nFingers) {
             }
             ret = tb + 1;
         } else if (type == 1) {
-            NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-            [cursorWindow orderOut:nil];
-            [pool release];
             type = 0;
             quickTabSwitching = 0;
 
@@ -2630,9 +2644,6 @@ static int gestureMagicMouseThumb(const Finger *data, int nFingers) {
             }
         }
     } else if (type == 1) {
-        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-        [cursorWindow orderOut:nil];
-        [pool release];
         type = 0;
         quickTabSwitching = 0;
 
